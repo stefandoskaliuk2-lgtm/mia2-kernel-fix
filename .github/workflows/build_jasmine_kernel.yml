@@ -80,6 +80,13 @@ jobs:
           if "CONFIG_DEBUG_FS=y" not in cfg_txt:
               cfg.write_text(cfg_txt + "\nCONFIG_DEBUG_FS=y\n", encoding="utf-8")
               print("Enabled CONFIG_DEBUG_FS=y in jasmine_sprout.config")
+          
+          fpc = Path("kernel/drivers/input/fingerprint/fpc/fpc1020_platform_tee.c")
+          fpc_txt = fpc.read_text(encoding="utf-8")
+          stub = "void __attribute__((weak)) mdss_prim_panel_fb_unblank(int timeout) {}\n"
+          if "mdss_prim_panel_fb_unblank(int timeout)" not in fpc_txt:
+              fpc.write_text(stub + fpc_txt, encoding="utf-8")
+              print("Added weak stub for mdss_prim_panel_fb_unblank")
           PYEOF
 
       - name: Configure and compile kernel (jasmine_sprout)
