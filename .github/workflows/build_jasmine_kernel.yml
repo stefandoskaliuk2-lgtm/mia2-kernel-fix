@@ -1,0 +1,101 @@
+name: Build Mi A2 Kernel (Charging Fix)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl flex git \
+            libssl-dev libelf-dev python3 python-is-python3 \
+            clang-15 lld-15 llvm-15 \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+          mkdir -p "$HOME/llvm-bin"
+          for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-strip llvm-as; do
+            if [ -x "/usr/bin/${tool}-15" ]; then
+              ln -sf "/usr/bin/${tool}-15" "$HOME/llvm-bin/${tool}"
+            fi
+          done
+          echo "$HOME/llvm-bin" >> "$GITHUB_PATH"
+
+      - name: Clone exact Mi A2 LineageOS 23.2 kernel (4.19)
+        run: |
+          git clone --depth=1 -b lineage-23.2 \
+            https://github.com/iamimmanuelraj/android_kernel_xiaomi_sdm660.git kernel
+
+      - name: Apply PM660 (qpnp-smb2) charging recovery patch
+        run: |
+          python3 - << 'PYEOF'
+          from pathlib import Path
+
+          p = Path("kernel/drivers/power/supply/qcom/smb-lib.c")
+          src = p.read_text(encoding="utf-8")
+
+          target = """\tcase DISABLE_CHARGE:
+\t\tval->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+\t\tbreak;"""
+
+          replacement = """\tcase DISABLE_CHARGE: {
+\t\tu8 st2 = 0, st7 = 0, cmd = 0, cfg2 = 0;
+\t\tstatic unsigned long last_recover;
+
+\t\tsmblib_read(chg, BATTERY_CHARGER_STATUS_2_REG, &st2);
+\t\tsmblib_read(chg, BATTERY_CHARGER_STATUS_7_REG, &st7);
+\t\tsmblib_read(chg, CHARGING_ENABLE_CMD_REG, &cmd);
+\t\tsmblib_read(chg, CHGR_CFG2_REG, &cfg2);
+
+\t\tif (usb_online && !get_effective_result(chg->chg_disable_votable) &&
+\t\t    !(st2 & (BAT_TEMP_STATUS_TOO_HOT_BIT | BAT_TEMP_STATUS_TOO_COLD_BIT))) {
+\t\t\tpr_warn_ratelimited("smb-fix: stuck DISABLE_CHARGE st1=0x%02x st2=0x%02x st7=0x%02x cmd=0x%02x cfg2=0x%02x\\n",
+\t\t\t\tstat, st2, st7, cmd, cfg2);
+\t\t\tif (!last_recover || time_after(jiffies, last_recover + 15 * HZ)) {
+\t\t\t\tlast_recover = jiffies;
+\t\t\t\tsmblib_write(chg, BARK_BITE_WDOG_PET_REG, BARK_BITE_WDOG_PET_BIT);
+\t\t\t\tsmblib_masked_write(chg, CHGR_CFG2_REG,
+\t\t\t\t\tCHG_EN_POLARITY_BIT | CHG_EN_SRC_BIT, 0);
+\t\t\t\tsmblib_write(chg, CHARGING_ENABLE_CMD_REG, 0);
+\t\t\t\tsmblib_write(chg, CHARGING_ENABLE_CMD_REG, CHARGING_ENABLE_CMD_BIT);
+\t\t\t}
+\t\t}
+\t\tval->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+\t\tbreak;
+\t}"""
+
+          assert target in src, "Target block not found in smb-lib.c!"
+          p.write_text(src.replace(target, replacement, 1), encoding="utf-8")
+          print("Successfully patched drivers/power/supply/qcom/smb-lib.c")
+
+          cfg = Path("kernel/arch/arm64/configs/vendor/xiaomi/jasmine_sprout.config")
+          cfg_txt = cfg.read_text(encoding="utf-8")
+          if "CONFIG_DEBUG_FS=y" not in cfg_txt:
+              cfg.write_text(cfg_txt + "\nCONFIG_DEBUG_FS=y\n", encoding="utf-8")
+              print("Enabled CONFIG_DEBUG_FS=y in jasmine_sprout.config")
+          PYEOF
+
+      - name: Configure and compile kernel (jasmine_sprout)
+        working-directory: kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          MAKE_ARGS="O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+
+          make $MAKE_ARGS \
+            vendor/sdm660-perf_defconfig \
+            vendor/xiaomi/sdm660.config \
+            vendor/xiaomi/jasmine_sprout.config
+
+          make -j"$(nproc)" $MAKE_ARGS Image.gz-dtb
+
+          ls -lh out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Upload compiled Image.gz-dtb
+        uses: actions/upload-artifact@v4
+        with:
+          name: jasmine_sprout-Image.gz-dtb
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
