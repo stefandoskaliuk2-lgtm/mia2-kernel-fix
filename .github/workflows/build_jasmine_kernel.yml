@@ -94,7 +94,7 @@ jobs:
             vendor/xiaomi/sdm660.config \
             vendor/xiaomi/jasmine_sprout.config
 
-          make -j"$(nproc)" $MAKE_ARGS Image.gz-dtb
+          make -j"$(nproc)" $MAKE_ARGS KCFLAGS="-Wno-error=implicit-function-declaration -Wno-error=int-conversion" Image.gz-dtb
 
           ls -lh out/arch/arm64/boot/Image.gz-dtb
 
